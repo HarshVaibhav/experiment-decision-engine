@@ -1,68 +1,65 @@
 """Data loading and quality checks for A/B tests."""
-
 import pandas as pd
 from scipy import stats
 
 
-def load_and_validate(csv_path: str) -> pd.DataFrame:
-    """
-    Load CSV, validate columns, return DataFrame.
-
-    Ensures:
-    - userid is unique
-    - version in ['gate_30', 'gate_40']
-    - retention_1, retention_7 are boolean-like (0/1)
-    - sum_gamerounds is non-negative integer
-
-    Raises ValueError if validation fails.
-    """
+def load_and_validate(csv_path, required_columns=None, group_col="version",
+                      variants=None, binary_columns=(), non_negative_columns=(),
+                      unique_id_col=None):
+    """Load CSV and validate the requested experiment schema."""
     df = pd.read_csv(csv_path)
-
-    required = ['userid', 'version', 'sum_gamerounds', 'retention_1', 'retention_7']
-    missing = [c for c in required if c not in df.columns]
+    required = list(required_columns or [])
+    if group_col:
+        required.append(group_col)
+    if unique_id_col:
+        required.append(unique_id_col)
+    required += list(binary_columns or []) + list(non_negative_columns or [])
+    missing = sorted(set(c for c in required if c and c not in df.columns))
     if missing:
         raise ValueError(f"Missing columns: {missing}")
-
-    if df['userid'].duplicated().any():
-        raise ValueError("Duplicate userids found")
-
-    if not df['version'].isin(['gate_30', 'gate_40', 'control', 'treatment']).all():
-        raise ValueError("version must be 'gate_30'/'gate_40' or 'control'/'treatment'")
-
-    for col in ['retention_1', 'retention_7']:
-        if not df[col].isin([0, 1]).all():
-            raise ValueError(f"{col} must be 0 or 1")
-
-    if (df['sum_gamerounds'] < 0).any():
-        raise ValueError("sum_gamerounds cannot be negative")
-
+    if df.empty:
+        raise ValueError("The uploaded dataset is empty")
+    if unique_id_col and df[unique_id_col].duplicated().any():
+        raise ValueError(f"Duplicate {unique_id_col} values found")
+    if group_col and df[group_col].isna().any():
+        raise ValueError(f"{group_col} contains missing values")
+    if variants is not None:
+        unexpected = set(df[group_col].dropna().unique()) - set(variants)
+        if unexpected:
+            raise ValueError(f"Unexpected values in {group_col}: {sorted(map(str, unexpected))}")
+    for col in binary_columns or []:
+        if df[col].isna().any() or not df[col].isin([0, 1]).all():
+            raise ValueError(f"{col} must contain only 0 or 1 and no missing values")
+    for col in non_negative_columns or []:
+        values = pd.to_numeric(df[col], errors="coerce")
+        if values.isna().any() or (values < 0).any():
+            raise ValueError(f"{col} must contain non-negative numeric values")
     return df
 
 
-def srm_check(df: pd.DataFrame) -> dict:
-    """
-    Sample Ratio Mismatch (SRM) test using chi-square.
-
-    Null hypothesis: traffic split is 50/50.
-    Returns dict with test_stat, p_value, and verdict.
-    """
-    counts = df['version'].value_counts()
-    n_a = counts.get('gate_30', counts.get('control', 0))
-    n_b = counts.get('gate_40', counts.get('treatment', 0))
+def srm_check(df, group_col="version", variant_a="gate_30", variant_b="gate_40",
+              expected_ratio=(0.5, 0.5), alpha=0.01):
+    """Chi-square SRM check against a configurable expected allocation."""
+    if group_col not in df.columns:
+        raise ValueError(f"Missing group column: {group_col}")
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be between 0 and 1")
+    if len(expected_ratio) != 2 or any(x <= 0 for x in expected_ratio):
+        raise ValueError("expected_ratio must contain two positive values")
+    ratio_sum = sum(expected_ratio)
+    p_a, p_b = (x / ratio_sum for x in expected_ratio)
+    counts = df[group_col].value_counts()
+    n_a, n_b = int(counts.get(variant_a, 0)), int(counts.get(variant_b, 0))
+    unexpected = set(counts.index) - {variant_a, variant_b}
     total = n_a + n_b
-
-    expected = total / 2
-    chi2, p_value = stats.chisquare([n_a, n_b], [expected, expected])
-
-    # Detect which version naming convention is being used
-    if 'control' in df['version'].values or 'treatment' in df['version'].values:
-        version_names = {'control': n_a, 'treatment': n_b} if n_a + n_b > 0 else {'gate_30': n_a, 'gate_40': n_b}
-    else:
-        version_names = {'gate_30': n_a, 'gate_40': n_b}
-
-    return {
-        'chi2': chi2,
-        'p_value': p_value,
-        'verdict': 'PASS' if p_value > 0.01 else 'FAIL',
-        'counts': {k: int(v) for k, v in version_names.items()}
-    }
+    if total == 0:
+        raise ValueError("No rows found for the configured experiment variants")
+    expected = [total * p_a, total * p_b]
+    chi2, p_value = stats.chisquare([n_a, n_b], expected)
+    if unexpected:
+        p_value = 0.0
+    return {"chi2": float(chi2), "p_value": float(p_value), "alpha": alpha,
+            "verdict": "PASS" if p_value >= alpha else "FAIL",
+            "counts": {variant_a: n_a, variant_b: n_b},
+            "expected_counts": {variant_a: expected[0], variant_b: expected[1]},
+            "unexpected_groups": sorted(map(str, unexpected))}
