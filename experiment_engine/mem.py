@@ -1,145 +1,70 @@
-"""Decision memo generator for A/B tests."""
-
+"""Business-readable experiment decision memo generation."""
 from datetime import datetime
-from typing import Optional
 
 
-def generate_memo(experiment_name: str,
-                  variant_a_name: str = 'control',
-                  variant_b_name: str = 'treatment',
-                  metric: str = 'conversion_rate',
-                  n_a: int = 0,
-                  n_b: int = 0,
-                  successes_a: int = 0,
-                  successes_b: int = 0,
-                  uplift: float = 0.0,
-                  uplift_pct: float = 0.0,
-                  p_value: float = 1.0,
-                  ci_low: float = 0.0,
-                  ci_high: float = 0.0,
-                  bayes_prob: float = 0.0,
-                  bayes_expected_loss: float = 0.0,
-                  verdict: str = 'KEEP RUNNING',
-                  guardrails: list = None,
-                  srm_status: str = 'PASS') -> str:
-    """
-    Generate a one-page decision memo.
-
-    Returns markdown-formatted memo string.
-    """
-    if guardrails is None:
-        guardrails = []
-
-    # Format numbers
-    def fmt_pct(v, decimals=2):
-        return f"{v * 100:.{decimals}f}%"
-
-    def fmt_num(v, decimals=2):
-        return f"{v:.{decimals}f}"
-
-    # Guardrail status
-    guardrail_text = "None violated" if not guardrails or all(g == "PASS" for g in guardrails) else \
-                     "; ".join(guardrails)
-
-    # Significance note
-    sig_note = "statistically significant" if p_value < 0.05 else "not statistically significant"
-
-    memo = f"""# Experiment Decision Memo
-
-**Experiment:** {experiment_name}
-**Date:** {datetime.now().strftime('%Y-%m-%d')}
-**Metric:** {metric}
-
----
-
-## Recommendation: **{verdict}**
-
-### Key Results
-
-| Metric | Control ({variant_a_name}) | Treatment ({variant_b_name}) |
-|--------|---------------------------|-----------------------------|
-| Sample Size | {n_a:,} | {n_b:,} |
-| {metric.replace('_', ' ').title()} | {fmt_pct(successes_a/n_a) if n_a else 'N/A'} | {fmt_pct(successes_b/n_b) if n_b else 'N/A'} |
-| Uplift | — | {fmt_pct(uplift_pct, 2)} ({fmt_num(uplift, 4)}pp) |
-| p-value | {fmt_num(p_value, 4)} | |
-| 95% CI | [{fmt_num(ci_low, 4)}, {fmt_num(ci_high, 4)}] | |
-
-### Bayesian Analysis
-
-- **P(B > A):** {fmt_pct(bayes_prob, 1)}
-- **Expected Loss:** {fmt_num(bayes_expected_loss, 6)}
-
-### Guardrails
-
-{guardrail_text}
-
----
-
-## Statistical Summary
-
-- **Statistical Significance:** {sig_note} (α = 0.05)
-- **Direction:** {'Positive' if uplift > 0 else 'Negative' if uplift < 0 else 'Neutral'}
-- **SRM Status:** {srm_status}
-
----
-
-## Decision Rationale
-
-"""
-
-    if verdict == "SHIP":
-        memo += f"""The treatment variant shows a statistically significant uplift of {fmt_pct(uplift_pct, 2)} with a 95% confidence interval that excludes zero. The Bayesian probability that treatment outperforms control is {fmt_pct(bayes_prob, 1)}%, with low expected loss.
-
-**Recommendation:** Ship {variant_b_name}.
-"""
-    elif verdict == "DON'T SHIP":
-        memo += f"""The treatment variant shows a statistically significant negative effect of {fmt_pct(abs(uplift_pct), 2)}.
-
-**Recommendation:** Do not ship {variant_b_name}.
-"""
+def generate_memo(experiment_name, variant_a_name="control", variant_b_name="treatment",
+                  metric="conversion_rate", n_a=0, n_b=0, successes_a=0, successes_b=0,
+                  uplift=0.0, uplift_pct=0.0, p_value=1.0, ci_low=0.0, ci_high=0.0,
+                  bayes_prob=None, bayes_expected_loss=None, verdict="KEEP RUNNING",
+                  guardrails=None, srm_status="PASS", alpha=0.05, metric_type="binary",
+                  mean_a=None, mean_b=None, metric_label=None):
+    """Generate a Markdown memo with correctly labeled binary or continuous metrics."""
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must be between 0 and 1")
+    if metric_type not in {"binary", "continuous"}:
+        raise ValueError("metric_type must be 'binary' or 'continuous'")
+    guardrails = guardrails or []
+    label = metric_label or metric
+    if metric_type == "binary":
+        value_a = f"{successes_a / n_a:.2%}" if n_a else "N/A"
+        value_b = f"{successes_b / n_b:.2%}" if n_b else "N/A"
+        effect = f"{uplift * 100:+.2f} percentage points"
+        interval = f"[{ci_low * 100:+.2f}, {ci_high * 100:+.2f}] pp"
     else:
-        memo += f"""Current results are inconclusive. The observed uplift of {fmt_pct(uplift_pct, 2)} is not statistically significant (p = {fmt_num(p_value, 3)}).
+        value_a = f"{mean_a:.4f}" if mean_a is not None else "N/A"
+        value_b = f"{mean_b:.4f}" if mean_b is not None else "N/A"
+        effect = f"{uplift:+.4f}"
+        interval = f"[{ci_low:+.4f}, {ci_high:+.4f}]"
+    significance = "statistically significant" if p_value < alpha else "not statistically significant"
+    guardrail_text = "No guardrails configured" if not guardrails else "; ".join(map(str, guardrails))
+    lines = [
+        "# Experiment Decision Memo", "", f"**Experiment:** {experiment_name}",
+        f"**Date:** {datetime.now().strftime('%Y-%m-%d')}", f"**Primary metric:** {label}",
+        f"**Metric type:** {metric_type}", "", f"## Recommendation: **{verdict}**", "",
+        "| Metric | Control | Treatment |", "|---|---:|---:|",
+        f"| Sample size | {n_a:,} | {n_b:,} |", f"| {label} | {value_a} | {value_b} |",
+        f"| Treatment effect (B − A) | — | {effect} |", f"| p-value | {p_value:.6g} | |",
+        f"| {(1-alpha)*100:.0f}% CI | {interval} | |", "", "## Bayesian analysis", "",
+        f"- P(B > A): {bayes_prob:.2%}" if bayes_prob is not None else "- Not calculated for this metric type",
+        f"- Expected loss: {bayes_expected_loss:.6g}" if bayes_expected_loss is not None else "",
+        "", "## Data quality", "", f"- SRM: {srm_status}", f"- Guardrails: {guardrail_text}", "",
+        "## Interpretation", "", f"The observed treatment effect is {effect}. The result is {significance} at alpha = {alpha:g}.",
+        "", f"**Recommendation:** {verdict}.", "", "---", "", "*Generated by Experiment Decision Engine.*"
+    ]
+    return "\n".join(line for line in lines if line is not None)
 
-**Recommendation:** Continue running the experiment to reach statistical power.
-"""
 
-    memo += """
----
-
-*Generated by Experiment Decision Engine*
-"""
-    return memo
+def format_uplift_message(uplift_pp, uplift_pct):
+    """Format uplift; uplift_pp is an absolute proportion difference."""
+    return f"{uplift_pp * 100:+.2f} pp ({uplift_pct:+.1%} relative)"
 
 
-def format_uplift_message(uplift_pp: float, uplift_pct: float) -> str:
-    """Format uplift for display."""
-    if uplift_pp >= 0:
-        return f"+{uplift_pp:.2f}pp ({uplift_pct:+.1%} relative)"
-    else:
-        return f"{uplift_pp:.2f}pp ({uplift_pct:.1%} relative)"
-
-
-def check_guardrails(df, thresholds: dict = None) -> list:
-    """
-    Check guardrail metrics.
-
-    thresholds: dict of {metric: {'upper': x, 'lower': y}}
-    Returns list of "PASS" or violation description.
-    """
+def check_guardrails(df, thresholds=None):
+    """Check configured whole-dataset metric thresholds."""
     if thresholds is None:
         return []
-
-    violations = []
+    issues = []
     for metric, bounds in thresholds.items():
         if metric not in df.columns:
+            issues.append(f"{metric} missing from dataset")
             continue
-
-        values = df[metric]
-        mean_val = values.mean()
-
-        if 'upper' in bounds and mean_val > bounds['upper']:
-            violations.append(f"{metric} exceeds upper bound: {mean_val:.3f} > {bounds['upper']}")
-        if 'lower' in bounds and mean_val < bounds['lower']:
-            violations.append(f"{metric} below lower bound: {mean_val:.3f} < {bounds['lower']}")
-
-    return violations if violations else ["PASS"]
+        values = df[metric].dropna()
+        if values.empty:
+            issues.append(f"{metric} has no valid observations")
+            continue
+        mean = values.mean()
+        if "upper" in bounds and mean > bounds["upper"]:
+            issues.append(f"{metric} exceeds upper bound: {mean:.3f} > {bounds['upper']}")
+        if "lower" in bounds and mean < bounds["lower"]:
+            issues.append(f"{metric} below lower bound: {mean:.3f} < {bounds['lower']}")
+    return issues or ["PASS"]
