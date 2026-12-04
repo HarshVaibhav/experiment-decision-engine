@@ -1,92 +1,49 @@
-"""CUPED (Control Variable) variance reduction for A/B tests."""
-
+"""CUPED variance reduction using pre-experiment covariates."""
 import numpy as np
 import pandas as pd
-from scipy import stats
 
 
-def compute_cuped_multiplier(df: pd.DataFrame, metric: str,
-                             control: str = 'gate_30', treatment: str = 'gate_40',
-                             pre_metric: str = None) -> dict:
-    """
-    Compute CUPED adjustment multiplier.
+def compute_cuped_multiplier(df, metric, control="gate_30", treatment="gate_40", pre_metric=None):
+    """Estimate theta and empirical variance reduction using paired observations."""
+    if metric not in df.columns:
+        raise KeyError(f"Metric column not found: {metric}")
+    if not pre_metric or pre_metric not in df.columns:
+        variance = float(df[metric].var(ddof=1))
+        return {"theta": 0.0, "variance_reduction_pct": 0.0, "var_before": variance,
+                "var_after": variance, "pre_metric_needed": False}
+    paired = df[[metric, pre_metric]].dropna()
+    if len(paired) < 2:
+        raise ValueError("CUPED needs at least two complete metric/pre-metric rows")
+    x, y = paired[pre_metric].to_numpy(float), paired[metric].to_numpy(float)
+    var_x = float(np.var(x, ddof=1))
+    theta = float(np.cov(y, x, ddof=1)[0, 1] / var_x) if var_x > 0 else 0.0
+    adjusted = y - theta * (x - np.mean(x))
+    var_before, var_after = float(np.var(y, ddof=1)), float(np.var(adjusted, ddof=1))
+    reduction = (1 - var_after / var_before) * 100 if var_before > 0 else 0.0
+    return {"theta": theta, "variance_reduction_pct": float(reduction),
+            "var_before": var_before, "var_after": var_after, "pre_metric_needed": True}
 
-    Uses pre-period metric to reduce variance in post-period test metric.
 
-    Formula: Y_cuped = Y - theta * (X_pre - X_pre_mean)
-    where theta = Cov(Y, X_pre) / Var(X_pre)
-    """
-    if pre_metric and pre_metric in df.columns:
-        # Compute theta using combined data
-        cov = np.cov(df[metric], df[pre_metric])[0, 1]
-        var_pre = np.var(df[pre_metric])
-
-        if var_pre > 0:
-            theta = cov / var_pre
-        else:
-            theta = 0
+def apply_cuped(df, metric, control="gate_30", treatment="gate_40", pre_metric=None):
+    """Return a copy with a CUPED-adjusted metric."""
+    result = df.copy()
+    info = compute_cuped_multiplier(result, metric, control, treatment, pre_metric)
+    if not pre_metric or pre_metric not in result.columns:
+        result[f"cuped_{metric}"] = result[metric]
     else:
-        theta = 0
-
-    # Theoretical variance reduction
-    var_a = np.var(df[metric])
-    var_b = np.var(df[metric])
-
-    reduction = (1 - abs(theta)) * 100 if theta != 0 else 0
-
-    return {
-        'theta': theta,
-        'variance_reduction_pct': reduction,
-        'var_before': (var_a + var_b) / 2,
-        'pre_metric_needed': pre_metric is not None and pre_metric in df.columns
-    }
+        result[f"cuped_{metric}"] = result[metric] - info["theta"] * (result[pre_metric] - result[pre_metric].mean())
+    return result
 
 
-def apply_cuped(df: pd.DataFrame, metric: str,
-                control: str = 'gate_30', treatment: str = 'gate_40',
-                pre_metric: str = None) -> pd.DataFrame:
-    """
-    Apply CUPED transformation to metric column.
-
-    Returns DataFrame with cuped_{metric} column added.
-    """
-    theta = compute_cuped_multiplier(df, metric, control, treatment, pre_metric)['theta']
-
-    if theta == 0:
-        df[f'cuped_{metric}'] = df[metric]
-        return df
-
-    pre_values = df[pre_metric] if pre_metric else 0
-    pre_mean = pre_values.mean() if pre_metric else 0
-
-    df[f'cuped_{metric}'] = df[metric] - theta * (pre_values - pre_mean)
-    return df
-
-
-def cuped_test_stats(df: pd.DataFrame, metric: str,
-                     control: str = 'gate_30', treatment: str = 'gate_40') -> dict:
-    """
-    Compute test statistics on a (CUPED-)adjusted metric.
-
-    ``metric`` may be the raw metric name (a ``cuped_``-prefixed column is
-    used when present) or the adjusted column name itself.
-
-    Returns t-test results comparing control vs treatment.
-    """
-    cuped_metric = f'cuped_{metric}' if f'cuped_{metric}' in df.columns else metric
-    if cuped_metric not in df.columns:
-        raise KeyError(f"Neither 'cuped_{metric}' nor '{metric}' found in DataFrame")
-
-    group_a = df[df['version'] == control][cuped_metric]
-    group_b = df[df['version'] == treatment][cuped_metric]
-
-    t_stat, p_value = stats.ttest_ind(group_a, group_b)
-    uplift = group_b.mean() - group_a.mean()
-
-    return {
-        't_stat': t_stat,
-        'p_value': p_value,
-        'uplift': uplift,
-        'n_control': len(group_a),
-        'n_treatment': len(group_b)
-    }
+def cuped_test_stats(df, metric, control="gate_30", treatment="gate_40"):
+    """Compare CUPED-adjusted means with Welch's t-test."""
+    from experiment_engine.frequentist import continuous_test
+    column = f"cuped_{metric}" if f"cuped_{metric}" in df.columns else metric
+    if column not in df.columns:
+        raise KeyError(f"Metric column not found: {column}")
+    if "version" not in df.columns:
+        raise KeyError("Expected group column 'version' not found")
+    a, b = df.loc[df.version == control, column], df.loc[df.version == treatment, column]
+    result = continuous_test(a.to_numpy(), b.to_numpy())
+    result.update({"n_control": len(a), "n_treatment": len(b)})
+    return result
